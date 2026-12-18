@@ -95,6 +95,7 @@ final class HttpCassette
     ];
 
     private const REDACTED = '[redacted]';
+    private const NORMALIZED_BOUNDARY = 'cassette-boundary';
     private const REQUEST_SIGNATURE = 'signature';
     private const REQUEST_SIGNATURE_V2 = 'signature_v2';
 
@@ -241,7 +242,10 @@ final class HttpCassette
      */
     private function redactRequest(string $method, string $url, array $options): array
     {
-        $headers = self::sanitizeHeaders(self::normalizeRequestHeaders($options));
+        $headers = self::normalizeMultipartBoundary(
+            self::sanitizeHeaders(self::normalizeRequestHeaders($options)),
+            self::multipartBoundary($options),
+        );
 
         $request = ['method' => $method, 'url' => $url];
 
@@ -312,10 +316,70 @@ final class HttpCassette
         $body = $options['json'] ?? $options['body'] ?? null;
 
         if (!\is_array($body)) {
+            if (\is_string($body) && null !== $boundary = self::multipartBoundary($options)) {
+                $body = self::normalizeBoundaryDelimiters($body, $boundary);
+            }
+
             return self::stubBinary($body);
         }
 
         return self::redactParameters($body);
+    }
+
+    /**
+     * The boundary of a multipart request body, or null when the request is not multipart.
+     *
+     * A boundary is random per request and appears in both the content type and the body, so a
+     * recording signed with it verbatim can only ever match the run that wrote it. A boundary
+     * that is not the first content-type parameter is not found, matching the HTTP client's own
+     * regex; such a request signs its body as it stands and is reproducible only within a run.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function multipartBoundary(array $options): ?string
+    {
+        $contentType = self::normalizeRequestHeaders($options)['content-type'][0] ?? '';
+
+        if (1 !== preg_match('{^multipart/form-data;\s*boundary=(?|"([^"\r\n]++)"|([^\s;"]++))}i', $contentType, $matches)) {
+            return null;
+        }
+
+        return $matches[1];
+    }
+
+    /**
+     * Replaces the delimiter lines of a multipart body with the fixed token.
+     *
+     * Only `--<boundary>` at the start of a line is a delimiter, so a boundary short enough to
+     * occur inside an uploaded part cannot corrupt the stored body. The recorded byte count is
+     * the count after this substitution, not the size of the upload on the wire.
+     */
+    private static function normalizeBoundaryDelimiters(string $body, string $boundary): string
+    {
+        return preg_replace(
+            '{(\A|\r\n)--'.preg_quote($boundary, '{').'}',
+            '$1--'.self::NORMALIZED_BOUNDARY,
+            $body,
+        ) ?? $body;
+    }
+
+    /**
+     * @param array<string, list<string>> $headers
+     *
+     * @return array<string, list<string>>
+     */
+    private static function normalizeMultipartBoundary(array $headers, ?string $boundary): array
+    {
+        if (null === $boundary || !isset($headers['content-type'])) {
+            return $headers;
+        }
+
+        $headers['content-type'] = array_map(
+            static fn (string $value): string => str_replace($boundary, self::NORMALIZED_BOUNDARY, $value),
+            $headers['content-type'],
+        );
+
+        return $headers;
     }
 
     /**
@@ -451,6 +515,12 @@ final class HttpCassette
                 return;
             }
 
+            if (self::recordsAnEmptyMultipartBody($recordedRequest)
+                && $recordedRequest[self::REQUEST_SIGNATURE_V2] === self::signature($method, $url, $query, new \stdClass())
+            ) {
+                return;
+            }
+
             // $body is the redacted form from here on, so the message compares like with like: the
             // recorded body is redacted too, and reporting "body differs" for a redaction that did
             // its job would point at the wrong thing.
@@ -469,7 +539,38 @@ final class HttpCassette
             return;
         }
 
+        if (self::recordsAnEmptyMultipartBody($recordedRequest)
+            && $recordedRequest[self::REQUEST_SIGNATURE] === self::legacySignature($method, $url, new \stdClass())
+        ) {
+            return;
+        }
+
         throw new RuntimeException(self::mismatchMessage($recordedRequest, $method, $url, $options, $body, $path, $cursor));
+    }
+
+    /**
+     * Whether the recording is a multipart upload that stored no body to verify against.
+     *
+     * `json_encode()` renders an unread upload `{}`, so such a cassette holds nothing to compare a
+     * live body with and is accepted on method, URL and query alone. The decision is read from the
+     * cassette, never from the live request: a cassette that stores a body is always compared
+     * against it, and re-recording one of these takes it off this path for good.
+     *
+     * @param array<string, mixed> $recordedRequest
+     */
+    private static function recordsAnEmptyMultipartBody(array $recordedRequest): bool
+    {
+        if ([] !== ($recordedRequest['body'] ?? null)) {
+            return false;
+        }
+
+        foreach ($recordedRequest['headers']['content-type'] ?? [] as $contentType) {
+            if (\is_string($contentType) && 0 === stripos($contentType, 'multipart/')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

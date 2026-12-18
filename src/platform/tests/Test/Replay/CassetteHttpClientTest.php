@@ -39,6 +39,7 @@ final class CassetteHttpClientTest extends TestCase
     private const RECORDED_TEMPERATURE = 1.0;
     private const REPLAYED_TEMPERATURE = 1;
     private const REQUEST_URL = 'https://example.com/chat';
+    private const UPLOAD_URL = 'https://example.com/v1/speech-to-text';
 
     private string $path;
 
@@ -662,5 +663,240 @@ final class CassetteHttpClientTest extends TestCase
             self::REPLAY_RESPONSE,
             $client->request('POST', self::REQUEST_URL, ['json' => [self::INPUT_KEY => 'write to bob@example.com']])->getContent(),
         );
+    }
+
+    public function testRecordsAnIterableUploadBodyInsteadOfAnEmptyObject()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $client = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+
+        $client->request('POST', self::UPLOAD_URL, ['body' => self::chunks('part-one', 'part-two')]);
+
+        $data = json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR);
+
+        $this->assertSame('part-onepart-two', $data['interactions'][0]['request']['body']);
+    }
+
+    public function testRecordsANonUtf8IterableUploadBodyAsABinaryStub()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $client = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+
+        $client->request('POST', self::UPLOAD_URL, ['body' => self::chunks("\x00\x01binary", "\xff\xfebytes")]);
+
+        $data = json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR);
+
+        $body = $data['interactions'][0]['request']['body'];
+
+        $this->assertIsString($body);
+        $this->assertMatchesRegularExpression('/^\[binary body, 15 bytes, xxh128 [0-9a-f]{32}\]$/', $body);
+    }
+
+    public function testReplayNoticesAChangedIterableUpload()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $recorder = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+        $recorder->request('POST', self::UPLOAD_URL, ['body' => self::chunks('recorded-upload')]);
+
+        $replayer = new CassetteHttpClient(new HttpCassette($this->path), null, false);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('does not match the recorded request signature');
+
+        $replayer->request('POST', self::UPLOAD_URL, ['body' => self::chunks('replayed-upload')])->getContent();
+    }
+
+    public function testReplaysAMultipartUploadRecordedUnderADifferentBoundary()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $recorder = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+        $recorder->request('POST', self::UPLOAD_URL, self::multipartUpload('NGOU5v2R', 'audio bytes'));
+
+        $replayer = new CassetteHttpClient(new HttpCassette($this->path), null, false);
+
+        $this->assertSame(
+            '{"text":"hi"}',
+            $replayer->request('POST', self::UPLOAD_URL, self::multipartUpload('VCw8eDp_', 'audio bytes'))->getContent(),
+        );
+    }
+
+    public function testReplayNoticesAChangedMultipartUploadUnderADifferentBoundary()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $recorder = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+        $recorder->request('POST', self::UPLOAD_URL, self::multipartUpload('NGOU5v2R', 'audio bytes'));
+
+        $replayer = new CassetteHttpClient(new HttpCassette($this->path), null, false);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('does not match the recorded request signature');
+
+        $replayer->request('POST', self::UPLOAD_URL, self::multipartUpload('VCw8eDp_', 'other bytes'))->getContent();
+    }
+
+    public function testRecordsACallableUploadBodyInsteadOfAnEmptyObject()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $client = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+
+        $chunks = ['first-', 'second'];
+        $client->request('POST', self::UPLOAD_URL, ['body' => static function () use (&$chunks): string {
+            return array_shift($chunks) ?? '';
+        }]);
+
+        $data = json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR);
+
+        $this->assertSame('first-second', $data['interactions'][0]['request']['body']);
+    }
+
+    public function testRecordsAGeneratorFunctionUploadBodyInsteadOfAnEmptyObject()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $client = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+
+        $client->request('POST', self::UPLOAD_URL, ['body' => static function (): \Generator {
+            yield 'yielded-';
+            yield 'chunks';
+        }]);
+
+        $data = json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR);
+
+        $this->assertSame('yielded-chunks', $data['interactions'][0]['request']['body']);
+    }
+
+    public function testReplaysAMultipartCassetteThatStoredNoBody()
+    {
+        // The shape of the five committed multipart cassettes: `json_encode()` rendered the
+        // unread upload `{}`, so the signature describes a request with no body.
+        $recorder = new HttpCassette($this->path);
+        $recorder->record(
+            'POST',
+            self::UPLOAD_URL,
+            self::multipartUpload('NGOU5v2R', 'audio bytes'),
+            200,
+            [self::CONTENT_TYPE_HEADER => [self::JSON_CONTENT_TYPE]],
+            self::REPLAY_RESPONSE,
+        );
+
+        $this->assertSame([], json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR)['interactions'][0]['request']['body']);
+
+        $replayer = new CassetteHttpClient(new HttpCassette($this->path), null, false);
+
+        $this->assertSame(
+            self::REPLAY_RESPONSE,
+            $replayer->request('POST', self::UPLOAD_URL, self::multipartUpload('VCw8eDp_', 'audio bytes'))->getContent(),
+        );
+    }
+
+    public function testAMultipartCassetteThatStoredNoBodyCannotNoticeAChangedUpload()
+    {
+        // The documented cost of accepting those five cassettes: nothing in them describes the
+        // upload, so a different one replays. Re-recording the cassette is what fixes it.
+        $recorder = new HttpCassette($this->path);
+        $recorder->record(
+            'POST',
+            self::UPLOAD_URL,
+            self::multipartUpload('NGOU5v2R', 'audio bytes'),
+            200,
+            [self::CONTENT_TYPE_HEADER => [self::JSON_CONTENT_TYPE]],
+            self::REPLAY_RESPONSE,
+        );
+
+        $replayer = new CassetteHttpClient(new HttpCassette($this->path), null, false);
+
+        $this->assertSame(
+            self::REPLAY_RESPONSE,
+            $replayer->request('POST', self::UPLOAD_URL, self::multipartUpload('VCw8eDp_', 'other bytes'))->getContent(),
+        );
+    }
+
+    public function testACassetteRecordedWithAnUploadNoticesAChangedUploadAgain()
+    {
+        // The same cassette once re-recorded through the client: it now stores the upload, so it
+        // leaves the empty-body path and verifies like any other request.
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $recorder = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+        $recorder->request('POST', self::UPLOAD_URL, self::multipartUpload('NGOU5v2R', 'audio bytes'));
+
+        $this->assertNotSame(
+            [],
+            json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR)['interactions'][0]['request']['body'],
+        );
+
+        $replayer = new CassetteHttpClient(new HttpCassette($this->path), null, false);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('does not match the recorded request signature');
+
+        $replayer->request('POST', self::UPLOAD_URL, self::multipartUpload('VCw8eDp_', 'other bytes'))->getContent();
+    }
+
+    public function testACassetteThatStoredNoBodyStillVerifiesANonMultipartRequest()
+    {
+        // The empty-body path is keyed on the recording being multipart, so a JSON request that
+        // recorded no body is still compared against the live one.
+        $recorder = new HttpCassette($this->path);
+        $recorder->record(
+            'POST',
+            self::UPLOAD_URL,
+            ['headers' => [self::CONTENT_TYPE_HEADER => self::JSON_CONTENT_TYPE], 'body' => self::chunks('recorded')],
+            200,
+            [self::CONTENT_TYPE_HEADER => [self::JSON_CONTENT_TYPE]],
+            self::REPLAY_RESPONSE,
+        );
+
+        $replayer = new CassetteHttpClient(new HttpCassette($this->path), null, false);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('does not match the recorded request signature');
+
+        $replayer->request('POST', self::UPLOAD_URL, ['headers' => [self::CONTENT_TYPE_HEADER => self::JSON_CONTENT_TYPE], 'body' => self::chunks('replayed')])->getContent();
+    }
+
+    public function testRefusesToSignAnUploadLargerThanTheMaterializationLimit()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $client = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('streams more than 16777216 bytes');
+
+        $client->request('POST', self::UPLOAD_URL, ['body' => self::chunks(str_repeat('a', 16 * 1024 * 1024 + 1))]);
+    }
+
+    public function testRejectsACallableBodyThatDoesNotReturnAString()
+    {
+        $realClient = new MockHttpClient(new JsonMockResponse(['text' => 'hi']));
+        $client = new CassetteHttpClient(new HttpCassette($this->path), $realClient, true);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('must be a string, "null" returned');
+
+        $client->request('POST', self::UPLOAD_URL, ['body' => static fn (): ?string => null]);
+    }
+
+    /**
+     * The upload bodies of the ElevenLabs and EdenAI bridges, which pass
+     * `FormDataPart::bodyToIterable()`. Written out here because `symfony/mime` is not a
+     * dependency of this component.
+     *
+     * @return array<string, mixed>
+     */
+    private static function multipartUpload(string $boundary, string $contents): array
+    {
+        return [
+            'headers' => ['content-type' => 'multipart/form-data; boundary='.$boundary],
+            'body' => self::chunks(
+                '--'.$boundary."\r\n",
+                "Content-Disposition: form-data; name=\"file\"; filename=\"audio.mp3\"\r\n\r\n",
+                $contents."\r\n",
+                '--'.$boundary."--\r\n",
+            ),
+        ];
+    }
+
+    private static function chunks(string ...$chunks): \Generator
+    {
+        yield from $chunks;
     }
 }

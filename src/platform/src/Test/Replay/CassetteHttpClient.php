@@ -43,6 +43,16 @@ final class CassetteHttpClient implements HttpClientInterface
      */
     private const STRIPPED_RESPONSE_HEADERS = ['content-length', 'content-encoding', 'transfer-encoding', 'connection'];
 
+    /**
+     * The chunk size a callable request body is asked for, mirroring the HTTP client's own.
+     */
+    private const BODY_CHUNK_SIZE = 16372;
+
+    /**
+     * The largest iterable or callable request body that is read into memory to be signed.
+     */
+    private const MAX_MATERIALIZED_BODY = 16 * 1024 * 1024;
+
     private readonly bool $record;
 
     private readonly MockHttpClient $replayClient;
@@ -70,18 +80,24 @@ final class CassetteHttpClient implements HttpClientInterface
      */
     public function request(string $method, string $url, array $options = []): ResponseInterface
     {
+        $streamed = self::isStreamedBody($options['body'] ?? null);
+        $options = self::materializeStreamedBody($options);
+
         if (!$this->record) {
             return self::toMockClientResponse($this->cassette->nextFor($method, $url, $options), $method, $url, $options);
         }
+
+        // A string body is framed with Content-Length where a streamed one is sent chunked.
+        $liveOptions = $streamed ? ['body' => self::chunkedBody($options['body'])] + $options : $options;
 
         // AWS credential providers use the configured transport to contact SSO, STS, ECS or IMDS.
         // Those exchanges authenticate the inference request but are not part of it: never persist
         // their credential-bearing responses or consume a replay interaction for them.
         if (self::isAwsCredentialRequest($url)) {
-            return $this->realClient->request($method, $url, $options);
+            return $this->realClient->request($method, $url, $liveOptions);
         }
 
-        $response = $this->realClient->request($method, $url, $options);
+        $response = $this->realClient->request($method, $url, $liveOptions);
 
         $status = $response->getStatusCode();
         $headers = $response->getHeaders(false);
@@ -92,7 +108,7 @@ final class CassetteHttpClient implements HttpClientInterface
 
         // Re-issue the recorded bytes through a MockHttpClient so the caller reads exactly what
         // replay will serve (a bare MockResponse cannot be consumed on its own). The request body
-        // is left out: the live request already consumed streamed uploads, which cannot be re-read.
+        // is left out: the response is already decided and the mock transport never sends one.
         return self::toMockClientResponse(['status' => $status, 'headers' => $headers, 'body' => $body, 'body_format' => $bodyFormat], $method, $url, array_diff_key($options, ['body' => true, 'json' => true]));
     }
 
@@ -107,6 +123,95 @@ final class CassetteHttpClient implements HttpClientInterface
     public function withOptions(array $options): static
     {
         return new self($this->cassette, $this->realClient?->withOptions($options), $this->record);
+    }
+
+    /**
+     * Whether a request body is one the client streams rather than sends as it stands.
+     */
+    private static function isStreamedBody(mixed $body): bool
+    {
+        return $body instanceof \Traversable || $body instanceof \Closure;
+    }
+
+    /**
+     * Turns an iterable or callable request body into the bytes it will send.
+     *
+     * The HTTP client contract allows a body to be a `Traversable` or a `Closure` as well as a
+     * string or a stream; the multipart uploads of the ElevenLabs and EdenAI bridges pass the
+     * generator of `FormDataPart::bodyToIterable()`. Neither shape survives being signed or
+     * stored, because `json_encode()` renders both as `{}`.
+     *
+     * A streamed body can only be read once, so it is read here, before {@see HttpCassette} and
+     * the live request are given the options. The signature needs those bytes on record and on
+     * replay alike, so the read is bounded by {@see MAX_MATERIALIZED_BODY}: a larger upload
+     * belongs in a stream resource, which the cassette stubs without reading.
+     *
+     * @param array<string, mixed> $options
+     *
+     * @return array<string, mixed>
+     */
+    private static function materializeStreamedBody(array $options): array
+    {
+        $body = $options['body'] ?? null;
+
+        if ($body instanceof \Closure) {
+            $reflection = new \ReflectionFunction($body);
+            $body = $reflection->isGenerator() ? $body(self::BODY_CHUNK_SIZE) : self::chunksOf($body);
+        }
+
+        if (!$body instanceof \Traversable) {
+            return $options;
+        }
+
+        $chunks = '';
+        foreach ($body as $chunk) {
+            $chunks .= $chunk;
+
+            if (\strlen($chunks) > self::MAX_MATERIALIZED_BODY) {
+                throw new InvalidArgumentException(\sprintf('The "body" option streams more than %d bytes, which a cassette cannot sign; pass a stream resource instead.', self::MAX_MATERIALIZED_BODY));
+            }
+        }
+
+        $options['body'] = $chunks;
+
+        return $options;
+    }
+
+    /**
+     * Re-emits materialized bytes as the HTTP client reads a callable body.
+     */
+    private static function chunkedBody(string $body): \Closure
+    {
+        $offset = 0;
+
+        return static function (int $size) use ($body, &$offset): string {
+            $chunk = substr($body, $offset, max(0, $size));
+            $offset += \strlen($chunk);
+
+            return $chunk;
+        };
+    }
+
+    /**
+     * A callable body is read the way the HTTP client reads it: called with a chunk size until it
+     * returns the empty string.
+     *
+     * @return \Generator<int, string>
+     */
+    private static function chunksOf(\Closure $body): \Generator
+    {
+        while (true) {
+            // Same contract as CurlHttpClient::readRequestBody(): a non-string is an error, not an end.
+            if (!\is_string($chunk = $body(self::BODY_CHUNK_SIZE))) {
+                throw new InvalidArgumentException(\sprintf('The return value of the "body" option callback must be a string, "%s" returned.', get_debug_type($chunk)));
+            }
+
+            if ('' === $chunk) {
+                return;
+            }
+
+            yield $chunk;
+        }
     }
 
     /**

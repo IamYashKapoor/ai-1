@@ -188,6 +188,47 @@ final class HttpCassetteTest extends TestCase
         $replay->next();
     }
 
+    public function testRecordNormalizesTheMultipartBoundaryAndReplaysUnderAnother()
+    {
+        $cassette = new HttpCassette($this->path);
+        $cassette->record('POST', 'https://example.com/v1/speech-to-text', self::multipart('NGOU5v2R', 'audio bytes'), 200, [], '{"text":"hi"}');
+
+        $stored = json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR)['interactions'][0]['request'];
+
+        $this->assertSame(['multipart/form-data; boundary=cassette-boundary'], $stored['headers']['content-type']);
+        $this->assertStringNotContainsString('NGOU5v2R', $stored['body']);
+
+        $replay = new HttpCassette($this->path);
+
+        $this->assertSame(
+            '{"text":"hi"}',
+            $replay->nextFor('POST', 'https://example.com/v1/speech-to-text', self::multipart('VCw8eDp_', 'audio bytes'))['body'],
+        );
+    }
+
+    public function testRecordKeepsAShortBoundaryThatAlsoOccursInsideAPart()
+    {
+        $cassette = new HttpCassette($this->path);
+        $cassette->record('POST', 'https://example.com/v1/speech-to-text', self::multipart('a', 'a step above a line'), 200, [], '{"text":"hi"}');
+
+        $stored = json_decode((string) file_get_contents($this->path), true, flags: \JSON_THROW_ON_ERROR)['interactions'][0]['request'];
+
+        $this->assertStringContainsString('a step above a line', $stored['body']);
+    }
+
+    public function testReplayRejectsAChangedMultipartUpload()
+    {
+        $cassette = new HttpCassette($this->path);
+        $cassette->record('POST', 'https://example.com/v1/speech-to-text', self::multipart('NGOU5v2R', 'audio bytes'), 200, [], '{"text":"hi"}');
+
+        $replay = new HttpCassette($this->path);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('does not match the recorded request signature');
+
+        $replay->nextFor('POST', 'https://example.com/v1/speech-to-text', self::multipart('VCw8eDp_', 'other bytes'));
+    }
+
     public function testRecordStubsStreamedMultipartBodyAndReplaysIt()
     {
         $file = tempnam(sys_get_temp_dir(), 'ai-upload-');
@@ -353,5 +394,22 @@ final class HttpCassetteTest extends TestCase
     public static function committedExampleCassettes(): iterable
     {
         yield 'agent/multi-turn-thinking-stream' => [\dirname(__DIR__, 3).'/../../examples/tests/fixtures/agent/multi-turn-thinking-stream.json'];
+    }
+
+    /**
+     * A multipart upload as the client hands it over: already one string, with the random boundary
+     * in both the content type and the delimiter lines.
+     *
+     * @return array<string, mixed>
+     */
+    private static function multipart(string $boundary, string $contents): array
+    {
+        return [
+            'headers' => ['content-type' => 'multipart/form-data; boundary='.$boundary],
+            'body' => '--'.$boundary."\r\n"
+                ."Content-Disposition: form-data; name=\"file\"; filename=\"audio.mp3\"\r\n\r\n"
+                .$contents."\r\n"
+                .'--'.$boundary."--\r\n",
+        ];
     }
 }
